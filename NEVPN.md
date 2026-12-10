@@ -33,7 +33,7 @@ changes. Every module of NE.VPN that builds OpenFlux replaces it with a tag
 of this repository:
 
 ```
-replace github.com/p1neappleXpress/OpenFlux => github.com/FijshH/OpenFlux v0.16.0-nevpn.3
+replace github.com/p1neappleXpress/OpenFlux => github.com/FijshH/OpenFlux v0.18.0-nevpn.1
 ```
 
 The five modules (`packages/openflux-carrier`, `services/openflux-pool`,
@@ -92,14 +92,7 @@ Every commit on `nevpn` that is not on the upstream tag it stands on.
 
 | Commit | Source | Why |
 |---|---|---|
-| l3: return path honours the carrier's limit and cuts what offload merged | `team/nightly` 0842c4d | Bulk downloads through an exit fell to 5-10 KB/s when receive offload merged segments larger than the carrier's limit. |
-| transport: a carrier can declare a packet size below 1280, and a batch size that is a hard limit | `team/nightly` f30ec4b | Needed by 0842c4d and fe77d0e. |
-| transport: control frames never wait on a carrier that takes nothing | `team/nightly` 109566c | A link nobody dials filled its batcher with pings and stopped the receive path: no new client could finish a handshake until a restart. |
-| tunnel: packets from the device honour the carrier's packet size | `team/nightly` fe77d0e | A device's TUN MTU above the carrier's: the first segments of a connection never arrived. |
 | nevpn: this file, the ledger, CI and the upstream watch | ours | Keeping the fork. |
-| session: the client survives a node restart from its first seconds | [OpenFluxTeam#4](https://github.com/OpenFluxTeam/OpenFlux/pull/4) | A client stuck on an exit that restarted (a pool deploy) until it noticed by itself. |
-| transport: the master key in 4 MiB, not 32 | [OpenFluxTeam#5](https://github.com/OpenFluxTeam/OpenFlux/pull/5) | The same scrypt key bytes with an eighth of the memory: phones kill a VPN service that spikes. About twice the CPU per key on an exit, once per secret. |
-| ios: eager KDF, smaller zstd window; transport: drop EagerKDF, keep the 1 MB zstd window | [OpenFluxTeam#7](https://github.com/OpenFluxTeam/OpenFlux/pull/7) | An encoder takes 1.3 MB instead of 16; any decoder reads it, so the wire is unchanged. The pool runs one per session. |
 | stripe: release a stopped stripe | [p1neappleXpress#196](https://github.com/p1neappleXpress/OpenFlux/pull/196) | Every stopped stripe kept its delivery goroutine and rings (about 5 MiB): the pool and the phone leaked one per reconnect. |
 | session: the client's first ping is repeated until the exit answers it | ours, on top of OpenFluxTeam#4 | #4's one ping raced the client's echo hello and the exit dropped it; it also went out on the carrier the hello came on, waking a lower-ranked one. To offer upstream. |
 | transport tests: count a carrier's packets once the handshake has settled | ours, on top of OpenFluxTeam#4 | Two priority tests flaked (1 run in 10 under `-race`) on the hellos #4 adds. To offer upstream. |
