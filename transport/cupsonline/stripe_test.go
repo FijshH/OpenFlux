@@ -168,6 +168,25 @@ func TestStripedFramesSurviveRelayCursorNoise(t *testing.T) {
 	}
 }
 
+// An idle striped exit with no client connected must not spam empty rooms with
+// compact-cursor probe RPCs (on a multi-session pool host, 1 RPC/s per idle
+// room exhausts cups.online's per-IP quota and triggers 429).
+func TestIdleStripedExitSendsNoCursorProbes(t *testing.T) {
+	f := newFakeCups(t)
+	t.Setenv("CUPS_STRIPE", "")
+	cfg := fastConfig()
+	cfg.NumRooms = 4
+	exit := mustStart(t, "", false, cfg)
+	waitFor(t, 5*time.Second, "exit channels up", func() bool { return allConnected(exit) })
+
+	time.Sleep(1500 * time.Millisecond)
+	var got int
+	f.locked(func() { got = f.cursorRPCs })
+	if got != 0 {
+		t.Fatalf("idle striped exit sent %d cursor RPC(s), want 0", got)
+	}
+}
+
 func expectInOrderCounting(t *testing.T, p *peer, n int, within time.Duration, got *atomic.Int64) {
 	if raceEnabled {
 		within *= 4 // a runner under -race is 5-10x slower

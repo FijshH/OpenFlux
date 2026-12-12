@@ -1018,6 +1018,18 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 		w.stats.bytesSent.Add(uint64(len(p)))
 		return true
 	}
+	waitIdle := func(d time.Duration) bool {
+		idle.Reset(d)
+		select {
+		case <-w.ctx.Done():
+			idle.Stop()
+			return false
+		case <-w.wake:
+		case <-idle.C:
+		}
+		idle.Stop()
+		return true
+	}
 	for w.ctx.Err() == nil {
 		if !w.connected.Load() {
 			if !sleepCtx(w.ctx, 50*time.Millisecond) {
@@ -1025,24 +1037,44 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 			}
 			continue
 		}
-		if probeUntil.IsZero() {
-			probeUntil = time.Now().Add(2 * time.Second)
+		// Answer a peer's compact-cursor probe right away, even while idle.
+		if w.cursorReply.Swap(false) {
+			if !w.holdForRefusal() {
+				return
+			}
+			if d := w.config.SendInterval - time.Since(w.lastSend); d > 0 {
+				if !sleepCtx(w.ctx, d) {
+					return
+				}
+			}
+			w.lastSend = time.Now()
+			_ = w.sendCursorProbe(cursorProbeReply)
+			continue
 		}
 		// Ack gate: wait while this room already has its window of RPCs
 		// unanswered, so a slow room (or uplink) holds the data in the
 		// stripe's queue instead of flooding the server with messages it
 		// drops from the relay. A reply (or the stripe) sends to wake.
-		for w.window > 0 && w.inflight.Load() >= int64(w.window) && w.connected.Load() {
-			idle.Reset(lanePollIdle)
-			select {
-			case <-w.ctx.Done():
+		for w.window > 0 && w.inflight.Load() >= int64(w.window) && w.connected.Load() && !w.cursorReply.Load() {
+			if !waitIdle(lanePollIdle) {
 				return
-			case <-w.wake:
-			case <-idle.C:
 			}
-			idle.Stop()
 		}
-		if !w.connected.Load() {
+		if !w.connected.Load() || w.cursorReply.Load() {
+			continue
+		}
+		// Pull before probing or touching the refusal gate: an idle room with
+		// nothing queued sends zero cursor RPCs instead of spamming empty rooms
+		// with compact-cursor offers once a second.
+		if next == nil {
+			if pieces := src(1); len(pieces) > 0 {
+				next = pieces[0]
+			}
+		}
+		if next == nil {
+			if !waitIdle(lanePollIdle) {
+				return
+			}
 			continue
 		}
 		if !w.holdForRefusal() {
@@ -1053,18 +1085,22 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 				return
 			}
 		}
-		if w.cursorReply.Swap(false) {
-			_ = w.sendCursorProbe(cursorProbeReply)
-		} else if !w.compactCursors.Load() && !time.Now().Before(nextProbe) {
-			_ = w.sendCursorProbe(cursorProbeOffer)
-			nextProbe = time.Now().Add(time.Second)
-		}
 		compact := w.compactCursors.Load()
-		if !compact && time.Now().Before(probeUntil) {
-			if !sleepCtx(w.ctx, 25*time.Millisecond) {
-				return
+		if !compact {
+			if probeUntil.IsZero() {
+				probeUntil = time.Now().Add(2 * time.Second)
 			}
-			continue
+			if time.Now().Before(probeUntil) {
+				if !time.Now().Before(nextProbe) {
+					w.lastSend = time.Now()
+					_ = w.sendCursorProbe(cursorProbeOffer)
+					nextProbe = time.Now().Add(500 * time.Millisecond)
+				}
+				if !waitIdle(25 * time.Millisecond) {
+					return
+				}
+				continue
+			}
 		}
 		limit = w.config.MaxMessageData
 		if compact {
@@ -1092,14 +1128,9 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 				next = nil
 				continue
 			}
-			idle.Reset(lanePollIdle)
-			select {
-			case <-w.ctx.Done():
+			if !waitIdle(lanePollIdle) {
 				return
-			case <-w.wake:
-			case <-idle.C:
 			}
-			idle.Stop()
 			continue
 		}
 		w.lastSend = time.Now()
@@ -1411,8 +1442,16 @@ func (w *cupsWS) handleReply(raw []byte) {
 			case cursorProbeOffer:
 				w.cursorReply.Store(true)
 				w.compactCursors.Store(true)
+				select {
+				case w.wake <- struct{}{}:
+				default:
+				}
 			case cursorProbeReply:
 				w.compactCursors.Store(true)
+				select {
+				case w.wake <- struct{}{}:
+				default:
+				}
 			}
 		}
 		return

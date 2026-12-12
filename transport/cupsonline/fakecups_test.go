@@ -55,10 +55,11 @@ type fakeCups struct {
 	// flagged: it may create rooms and open its own, and every other room's
 	// page answers it 403. While flagNew is set, every new user is flagged
 	// (the requests come from that address). owners: room -> its creator.
-	flagNew bool
-	flagged map[string]bool
-	owners  map[string]string
-	relayed   int
+	flagNew    bool
+	flagged    map[string]bool
+	owners     map[string]string
+	relayed    int
+	cursorRPCs int
 }
 
 type fakeConn struct {
@@ -263,6 +264,7 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 			c.send(fmt.Sprintf(`{"id":%d,"rpc":{}}`, cmd.ID))
 			if d := cmd.RPC.Data; cmd.RPC.Method == "shared_editor_change_cursors" && len(d.Cursors) > 0 {
 				f.mu.Lock()
+				f.cursorRPCs++
 				roundCoordinates := f.roundWideCoordinates
 				jitterCursors := f.jitterCursors
 				f.mu.Unlock()
