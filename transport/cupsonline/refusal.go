@@ -19,19 +19,22 @@ import (
 // over after refusalCalm without a refusal.
 // Variables only so tests can shorten them.
 var (
-	refusalPauseMin = 15 * time.Second
-	refusalPauseMax = 10 * time.Minute
-	refusalCalm     = 15 * time.Minute
+	refusalPauseMin   = 15 * time.Second
+	refusalPauseMax   = 20 * time.Minute
+	refusalCalm       = 25 * time.Minute
+	refusalProbeGrace = 5 * time.Second
 )
 
 // refusals is the process's pause: the address is the process's.
 var refusals refusalGate
 
 type refusalGate struct {
-	mu    sync.Mutex
-	until time.Time     // no message before this
-	step  time.Duration // the pause the last refusal began
-	last  time.Time     // the last refusal
+	mu         sync.Mutex
+	until      time.Time     // no message before this
+	step       time.Duration // the pause the last refusal began
+	last       time.Time     // the last refusal
+	probing    bool          // true after a refusal until one post-pause RPC is accepted
+	probeUntil time.Time     // other callers wait until this while one probe is in flight
 }
 
 // refused notes a 429 at now. A refusal during a pause is of a message sent
@@ -51,10 +54,12 @@ func (g *refusalGate) refused(now time.Time) (time.Duration, bool) {
 		g.step = min(2*g.step, refusalPauseMax)
 	}
 	g.until = now.Add(g.step)
+	g.probing = true
+	g.probeUntil = time.Time{}
 	return g.step, true
 }
 
-// wait is how long a message must still wait at now.
+// wait is how long a message must still wait for the current pause to end.
 func (g *refusalGate) wait(now time.Time) time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -62,6 +67,49 @@ func (g *refusalGate) wait(now time.Time) time.Duration {
 		return g.until.Sub(now)
 	}
 	return 0
+}
+
+// admit decides whether a caller may send an RPC at now. During a pause every
+// caller waits. Once the pause ends, only one caller is admitted to probe the
+// server while everyone else waits for up to refusalProbeGrace (or until
+// accepted() clears the gate or refused() begins the next pause). This avoids
+// a thundering herd of all rooms re-triggering 429 on the exact instant the
+// pause expires.
+func (g *refusalGate) admit(now time.Time) time.Duration {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if now.Before(g.until) {
+		return g.until.Sub(now)
+	}
+	if !g.probing {
+		return 0
+	}
+	if g.probeUntil.IsZero() || !now.Before(g.probeUntil) {
+		g.probeUntil = now.Add(refusalProbeGrace)
+		return 0
+	}
+	return g.probeUntil.Sub(now)
+}
+
+// accepted marks that a post-pause RPC succeeded, releasing all waiting rooms.
+func (g *refusalGate) accepted() {
+	g.mu.Lock()
+	if g.probing && !g.probeUntil.IsZero() {
+		g.probing = false
+		g.probeUntil = time.Time{}
+	}
+	g.mu.Unlock()
+}
+
+// reset clears the gate's state under its lock (for tests).
+func (g *refusalGate) reset() {
+	g.mu.Lock()
+	g.until = time.Time{}
+	g.step = 0
+	g.last = time.Time{}
+	g.probing = false
+	g.probeUntil = time.Time{}
+	g.mu.Unlock()
 }
 
 // isRefusal tells a reply's error of the address's quota: code 429.
@@ -81,10 +129,11 @@ func (w *cupsWS) noteRefusal() {
 	}
 }
 
-// holdForRefusal waits out a pause in force; false when the room stopped.
+// holdForRefusal waits out a pause (or another room's recovery probe) in force;
+// returns false when the room stopped.
 func (w *cupsWS) holdForRefusal() bool {
 	for {
-		d := refusals.wait(time.Now())
+		d := refusals.admit(time.Now())
 		if d <= 0 {
 			return true
 		}

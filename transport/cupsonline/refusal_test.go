@@ -35,13 +35,61 @@ func TestRefusalPauseGrowsAndCalmsDown(t *testing.T) {
 	}
 }
 
+func TestRefusalRecoveryProbesSingleFlight(t *testing.T) {
+	if refusalPauseMax <= 15*time.Minute {
+		t.Fatalf("refusalPauseMax = %v, must exceed cups.online's ~15m cooldown", refusalPauseMax)
+	}
+	var g refusalGate
+	t0 := time.Unix(2000, 0)
+	d, began := g.refused(t0)
+	if !began || d != refusalPauseMin {
+		t.Fatalf("first refusal: %v %v", d, began)
+	}
+	// While paused, nobody is admitted.
+	if wait := g.admit(t0.Add(d / 2)); wait <= 0 {
+		t.Fatalf("admitted during pause: %v", wait)
+	}
+	// When the pause ends, exactly one caller is admitted as a probe and every
+	// other caller waits during the probe grace window.
+	t1 := t0.Add(d)
+	if wait := g.admit(t1); wait != 0 {
+		t.Fatalf("first post-pause probe blocked: %v", wait)
+	}
+	for i := 0; i < 19; i++ {
+		if wait := g.admit(t1.Add(10 * time.Millisecond)); wait <= 0 {
+			t.Fatalf("peer %d admitted alongside active probe", i+2)
+		}
+	}
+	// If the probe fails with 429, the pause doubles and everyone stays blocked.
+	d2, began := g.refused(t1.Add(50 * time.Millisecond))
+	if !began || d2 != 2*refusalPauseMin {
+		t.Fatalf("second refusal: %v %v", d2, began)
+	}
+	t2 := t1.Add(50*time.Millisecond + d2)
+	if wait := g.admit(t2); wait != 0 {
+		t.Fatalf("probe after second pause blocked: %v", wait)
+	}
+	// If no reply arrives within refusalProbeGrace, another caller may retry.
+	if wait := g.admit(t2.Add(refusalProbeGrace)); wait != 0 {
+		t.Fatalf("fallback probe after grace blocked: %v", wait)
+	}
+	// Once an RPC is accepted, all callers are admitted immediately.
+	g.accepted()
+	if wait := g.admit(t2.Add(refusalProbeGrace + time.Millisecond)); wait != 0 {
+		t.Fatalf("caller blocked after accepted(): %v", wait)
+	}
+}
+
 // A refusing server gets nothing from any room while the pause lasts, and
 // traffic flows again once it takes messages.
 func TestARefusedAddressGoesQuiet(t *testing.T) {
-	refusals = refusalGate{}
+	refusals.reset()
 	oldMin, oldMax := refusalPauseMin, refusalPauseMax
 	refusalPauseMin, refusalPauseMax = 2*time.Second, 2*time.Second
-	t.Cleanup(func() { refusals, refusalPauseMin, refusalPauseMax = refusalGate{}, oldMin, oldMax })
+	t.Cleanup(func() {
+		refusals.reset()
+		refusalPauseMin, refusalPauseMax = oldMin, oldMax
+	})
 
 	f := newFakeCups(t)
 	exit, client := startPair(t, fastConfig())

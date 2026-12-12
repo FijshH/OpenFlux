@@ -883,7 +883,7 @@ func (w *cupsWS) keepAliveLoop(stop chan struct{}) {
 		case <-w.ctx.Done():
 			return
 		case <-t.C:
-			if refusals.wait(time.Now()) > 0 {
+			if refusals.admit(time.Now()) > 0 {
 				continue // a refused address keeps quiet, keepalives too (refusal.go)
 			}
 			_ = w.writeJSON(map[string]interface{}{
@@ -1354,7 +1354,9 @@ func (w *cupsWS) handleReply(raw []byte) {
 	// A reply to one of our cursor RPCs (ok or error) frees a slot in the
 	// ack gate and wakes the puller. Keepalive and handshake replies carry
 	// ids too but are not in dataIDs, so they're left alone.
+	hasID := false
 	if idf, ok := obj["id"].(float64); ok {
+		hasID = true
 		if _, had := w.dataIDs.LoadAndDelete(int64(idf)); had {
 			if w.inflight.Add(-1) < 0 {
 				w.inflight.Store(0)
@@ -1375,6 +1377,9 @@ func (w *cupsWS) handleReply(raw []byte) {
 			utils.Debugf("[CUPS] room %s turned down a message (%d so far): %v", shortRoom(w.roomUUID), n, e)
 		}
 		return
+	}
+	if hasID {
+		refusals.accepted()
 	}
 	push, ok := obj["push"].(map[string]interface{})
 	if !ok {
