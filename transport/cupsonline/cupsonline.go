@@ -662,8 +662,10 @@ type cupsWS struct {
 	codeSeq      atomic.Uint32
 	codeMu       sync.Mutex
 	codeWait     map[int64]chan codeAnswer
-	codeLast     string
-	codeKnown    bool
+	codeLast       string
+	codeKnown      bool
+	codeLimit      int // adaptive max blob bytes per call; 0 means codePieceBytes
+	codeFastStreak int // consecutive fast near-limit writes before growing codeLimit
 	// codeHead is the first part of a piece cut across two messages, waiting
 	// for the rest, whose number is codePartID (the reader goroutine only).
 	codeHead   []byte

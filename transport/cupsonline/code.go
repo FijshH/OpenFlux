@@ -58,6 +58,17 @@ const (
 	// replaces, the call is twice codePieceBytes in base64, and stays under
 	// the server's 65536 with room to spare.
 	codePieceBytes = 23000
+	// codeMinPieceBytes is the floor for adaptive call sizing (~4 KB base64,
+	// ~8.2 KB patch JSON) so writes still make progress inside a tight burst
+	// window on lossy paths without stalling past codeReplyTimeout.
+	codeMinPieceBytes = 3072
+	// codeSlowReply / codeFastReply drive AIMD call sizing: a healthy server
+	// replies in ~65-200 ms. Non-refusal failures and slow replies halve the
+	// limit; consecutive fast writes at least half full grow it back.
+	codeSlowReply = 1000 * time.Millisecond
+	codeFastReply = 400 * time.Millisecond
+	codeGrowStep  = 2048
+	codeGrowAfter = 2
 	// codeAckRoom of a call is left to the stripe's ack that goes first: an
 	// ack that lists no holes is a dozen bytes. A piece is cut to what is
 	// left, so a call always carries the ack and a whole piece.
@@ -298,6 +309,50 @@ func (w *cupsWS) readCode(data map[string]interface{}) {
 	w.readPieces(blob)
 }
 
+func (w *cupsWS) codePieceLimit() int {
+	if w.codeLimit <= 0 {
+		return codePieceBytes
+	}
+	return w.codeLimit
+}
+
+func (w *cupsWS) shrinkCodeLimit() {
+	next := w.codePieceLimit() / 2
+	if next < codeMinPieceBytes {
+		next = codeMinPieceBytes
+	}
+	w.codeLimit = next
+	w.codeFastStreak = 0
+}
+
+func (w *cupsWS) noteCodeReply(blobLen int, elapsed time.Duration, err error) {
+	if err != nil {
+		if errors.Is(err, errStopped) || codeRefusal(err) {
+			return
+		}
+		w.shrinkCodeLimit()
+		return
+	}
+	if elapsed >= codeSlowReply {
+		w.shrinkCodeLimit()
+		return
+	}
+	cur := w.codePieceLimit()
+	if elapsed < codeFastReply && cur < codePieceBytes && blobLen >= cur/2 {
+		w.codeFastStreak++
+		if w.codeFastStreak >= codeGrowAfter {
+			next := cur + codeGrowStep
+			if next > codePieceBytes {
+				next = codePieceBytes
+			}
+			w.codeLimit = next
+			w.codeFastStreak = 0
+		}
+	} else if elapsed >= codeFastReply {
+		w.codeFastStreak = 0
+	}
+}
+
 // codeLoop is sendLoop for a room of the text channel that this node
 // writes. Each turn takes from the stripe what one call may carry - the ack
 // first, as many pieces as fit - and with something to send waits for the
@@ -339,8 +394,9 @@ func (w *cupsWS) codeLoop(src func(max int) [][]byte) {
 			}
 		}
 		again = false
+		limit := w.codePieceLimit()
 		var blob []byte
-		blob, next = takeCodeBlob(src, next, codePieceBytes) // next is the loop's own: what this call holds back
+		blob, next = takeCodeBlob(src, next, limit) // next is the loop's own: what this call holds back
 		if len(blob) == 0 {
 			continue // nothing to send: no request is spent on an idle turn
 		}
@@ -352,11 +408,14 @@ func (w *cupsWS) codeLoop(src func(max int) [][]byte) {
 			return
 		}
 		if len(blob) < codeLingerBytes && next.data == nil {
-			blob, next = w.lingerCode(src, blob)
+			blob, next = w.lingerCode(src, blob, limit)
 		}
 		if !w.codeKnown {
 			code, err := w.roomCode()
 			if err != nil {
+				if !errors.Is(err, errStopped) && !codeRefusal(err) {
+					w.shrinkCodeLimit()
+				}
 				if next.flags != 0 {
 					next = codeHeld{} // its first part was in the call not made
 				}
@@ -368,7 +427,9 @@ func (w *cupsWS) codeLoop(src func(max int) [][]byte) {
 			w.codeLast, w.codeKnown = code, true
 		}
 		w.codeSeq.Add(1)
+		start := time.Now()
 		err := w.writeCode(encodeCode(w.codeSeq.Load(), blob))
+		w.noteCodeReply(len(blob), time.Since(start), err)
 		switch {
 		case err == nil:
 			w.stats.packetsSent.Add(uint64(countPieces(blob)))
@@ -414,14 +475,14 @@ var (
 // over meanwhile go into the same call. blob is a message as takeCodeBlob
 // makes it, and so is what comes back, with what did not fit for the call
 // after.
-func (w *cupsWS) lingerCode(src func(max int) [][]byte, blob []byte) ([]byte, codeHeld) {
+func (w *cupsWS) lingerCode(src func(max int) [][]byte, blob []byte, limit int) ([]byte, codeHeld) {
 	wait := codeLingerSpent
 	if b := w.budget; b == nil || b.stocked() {
 		wait = codeLingerStocked
 	}
 	deadline := time.Now().Add(wait)
 	held := codeHeld{}
-	for len(blob) < codeLingerBytes && held.data == nil {
+	for len(blob) < codeLingerBytes && len(blob) < limit && held.data == nil {
 		d := time.Until(deadline)
 		if d <= 0 {
 			break
@@ -436,7 +497,7 @@ func (w *cupsWS) lingerCode(src func(max int) [][]byte, blob []byte) ([]byte, co
 		}
 		idle.Stop()
 		var more []byte
-		more, held = takeCodeBlob(src, codeHeld{}, codePieceBytes-len(blob))
+		more, held = takeCodeBlob(src, codeHeld{}, limit-len(blob))
 		blob = append(blob, more...)
 	}
 	return blob, held
@@ -541,7 +602,9 @@ func takeCodeBlob(src func(max int) [][]byte, held codeHeld, limit int) (blob []
 			n += cutIDBytes
 		}
 		if n > limit {
-			return nil, held // bigger than a call: the stripe never cuts one so big
+			// The adaptive limit shrank below what was held: drop it so the
+			// stripe resends it fresh instead of stalling forever.
+			return nil, codeHeld{}
 		}
 		put(held.data, held.flags, held.id)
 	}

@@ -606,3 +606,47 @@ func TestRoomListsOfTheTextChannel(t *testing.T) {
 		t.Fatal("a list of another format is taken for the third")
 	}
 }
+
+func TestCodeAdaptivePieceLimit(t *testing.T) {
+	w := &cupsWS{}
+	if got := w.codePieceLimit(); got != codePieceBytes {
+		t.Fatalf("initial limit = %d, want %d", got, codePieceBytes)
+	}
+	// A 429 refusal is quota, not packet loss: limit stays untouched.
+	w.noteCodeReply(codePieceBytes, 50*time.Millisecond, &codeError{e: map[string]interface{}{"code": float64(429)}})
+	if got := w.codePieceLimit(); got != codePieceBytes {
+		t.Fatalf("limit after 429 = %d, want %d", got, codePieceBytes)
+	}
+	// Timeout and slow replies halve the limit down to the floor.
+	w.noteCodeReply(codePieceBytes, codeReplyTimeout, errCodeTimeout)
+	if got := w.codePieceLimit(); got != codePieceBytes/2 {
+		t.Fatalf("limit after timeout = %d, want %d", got, codePieceBytes/2)
+	}
+	for i := 0; i < 6; i++ {
+		w.noteCodeReply(w.codePieceLimit(), codeSlowReply, nil)
+	}
+	if got := w.codePieceLimit(); got != codeMinPieceBytes {
+		t.Fatalf("limit floor = %d, want %d", got, codeMinPieceBytes)
+	}
+	// Small fast replies (acks) do not inflate the limit.
+	for i := 0; i < 4; i++ {
+		w.noteCodeReply(64, 50*time.Millisecond, nil)
+	}
+	if got := w.codePieceLimit(); got != codeMinPieceBytes {
+		t.Fatalf("limit after tiny acks = %d, want %d", got, codeMinPieceBytes)
+	}
+	// Consecutive fast near-limit writes grow it back up to codePieceBytes.
+	for i := 0; i < codeGrowAfter; i++ {
+		w.noteCodeReply(codeMinPieceBytes, 100*time.Millisecond, nil)
+	}
+	want := codeMinPieceBytes + codeGrowStep
+	if got := w.codePieceLimit(); got != want {
+		t.Fatalf("limit after %d fast full writes = %d, want %d", codeGrowAfter, got, want)
+	}
+	// Shrinking below a held piece drops the held piece instead of stalling.
+	held := codeHeld{data: bytes.Repeat([]byte("z"), codeMinPieceBytes+100)}
+	blob, next := takeCodeBlob(func(int) [][]byte { return nil }, held, codeMinPieceBytes)
+	if blob != nil || next.data != nil {
+		t.Fatalf("oversized held piece was kept: blob=%d next=%d", len(blob), len(next.data))
+	}
+}
