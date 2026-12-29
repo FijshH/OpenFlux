@@ -417,7 +417,8 @@ func TestTextRoomsKeepToTheAddressBucket(t *testing.T) {
 					next(t, client)
 				}
 			} else {
-				waitFor(t, 8*time.Second, "the address refused", func() bool { return fake.refused() > 0 })
+				// On slower CI runners with -race, unpaced rooms take longer than 8 s to hit quota=800.
+				waitFor(t, 25*time.Second, "the address refused", func() bool { return fake.refused() > 0 })
 			}
 			if n := fake.refused(); (n == 0) != paced {
 				t.Fatalf("paced=%v: the fake refused %d requests", paced, n)
