@@ -171,8 +171,9 @@ func TestParityMendsWhatTheLanesLose(t *testing.T) {
 	if made := B.fec.made(); made < frames/20 {
 		t.Fatalf("parity made out %d pieces of %d sent with a quarter lost: too few", made, frames)
 	}
+	snap := A.snd.snapshot()
 	t.Logf("delivered %d/%d: parity made out %d, resent %d (by timeout %d), parity pieces %d",
-		len(got), frames, B.fec.made(), A.snd.rtx, A.snd.rtxTime, A.snd.fecMade)
+		len(got), frames, B.fec.made(), snap.rtx, snap.rtxTimeout, snap.parity)
 }
 
 // Parity goes out only to a receiver that an ack says makes pieces out of

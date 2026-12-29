@@ -22,3 +22,7 @@ f14d2a74ac5d	later	2026-11-09	Legacy alternates for the pinned KDF context (70e2
 50fe23bdffeb	skip	2026-11-09	Changelog.
 d8eeed6c6e13	skip	2026-11-09	Telemost carrier; not built.
 f492a1a33b75	skip	2026-11-09	Changelog.
+4ede13d3b8a6	skip	2026-12-29	Yandex carrier; not built.
+e168871463cf	skip	2026-12-29	Telemost carrier; not built.
+3293d7089171	skip	2026-12-29	Boards carrier; not built.
+0a4e645da6b3	skip	2026-12-29	README screenshot cleanup only.
